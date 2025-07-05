@@ -7,11 +7,24 @@
 (define-constant err-invalid-amount (err u105))
 (define-constant err-withdrawal-locked (err u106))
 (define-constant err-invalid-proposal (err u107))
+(define-constant err-achievement-error (err u108))
+
+(define-constant loyalty-tier-bronze u1000)
+(define-constant loyalty-tier-silver u5000)
+(define-constant loyalty-tier-gold u15000)
+(define-constant loyalty-tier-diamond u50000)
+
+(define-constant achievement-early-adopter u1)
+(define-constant achievement-whale u2)
+(define-constant achievement-diamond-hands u3)
+(define-constant achievement-governance-champion u4)
+
 
 (define-data-var total-locked-btc uint u0)
 (define-data-var current-interest-rate uint u500)
 (define-data-var proposal-counter uint u0)
 (define-data-var dao-treasury uint u0)
+(define-data-var total-achievements-minted uint u0)
 
 (define-map user-deposits
   { user: principal }
@@ -255,4 +268,120 @@
 
 (define-read-only (get-proposal-counter)
   (var-get proposal-counter)
+)
+
+
+(define-map user-loyalty
+  { user: principal }
+  {
+    points: uint,
+    tier: uint,
+    streak-days: uint,
+    last-activity-block: uint,
+    total-earned-interest: uint
+  }
+)
+
+(define-map user-achievements
+  { user: principal, achievement-id: uint }
+  { earned: bool, earned-block: uint }
+)
+
+(define-public (update-loyalty-points (user principal) (activity-type (string-ascii 20)))
+  (let
+    (
+      (current-loyalty (default-to
+        { points: u0, tier: u0, streak-days: u0, last-activity-block: u0, total-earned-interest: u0 }
+        (map-get? user-loyalty { user: user })
+      ))
+      (current-block stacks-block-height)
+      (points-to-add (if (is-eq activity-type "deposit") u100
+                     (if (is-eq activity-type "vote") u50
+                     (if (is-eq activity-type "propose") u200 u10))))
+      (new-points (+ (get points current-loyalty) points-to-add))
+      (new-tier (calculate-loyalty-tier new-points))
+    )
+    (map-set user-loyalty
+      { user: user }
+      (merge current-loyalty {
+        points: new-points,
+        tier: new-tier,
+        last-activity-block: current-block
+      })
+    )
+    (unwrap-panic (check-and-award-achievements user))
+    (ok new-points)
+  )
+)
+
+(define-private (calculate-loyalty-tier (points uint))
+  (if (>= points loyalty-tier-diamond) u4
+  (if (>= points loyalty-tier-gold) u3
+  (if (>= points loyalty-tier-silver) u2
+  (if (>= points loyalty-tier-bronze) u1 u0))))
+)
+
+(define-private (check-and-award-achievements (user principal))
+  (let
+    (
+      (user-deposit (map-get? user-deposits { user: user }))
+      (user-power (map-get? user-voting-power { user: user }))
+      (loyalty-data (map-get? user-loyalty { user: user }))
+    )
+    (begin
+      (if (and (is-some user-deposit) (>= (get amount (unwrap-panic user-deposit)) u10000))
+        (unwrap-panic (award-achievement user achievement-whale))
+        false
+      )
+      (if (and (is-some loyalty-data) (>= (get tier (unwrap-panic loyalty-data)) u4))
+        (unwrap-panic (award-achievement user achievement-diamond-hands))
+        false
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-private (award-achievement (user principal) (achievement-id uint))
+  (if (is-none (map-get? user-achievements { user: user, achievement-id: achievement-id }))
+    (begin
+      (map-set user-achievements
+        { user: user, achievement-id: achievement-id }
+        { earned: true, earned-block: stacks-block-height }
+      )
+      (var-set total-achievements-minted (+ (var-get total-achievements-minted) u1))
+      (ok true)
+    )
+    (ok false)
+  )
+)
+
+(define-read-only (get-loyalty-bonus-multiplier (user principal))
+  (let
+    (
+      (loyalty-data (map-get? user-loyalty { user: user }))
+    )
+    (match loyalty-data
+      data (+ u100 (* (get tier data) u25))
+      u100
+    )
+  )
+)
+
+(define-read-only (get-user-loyalty (user principal))
+  (map-get? user-loyalty { user: user })
+)
+
+(define-read-only (get-user-achievement (user principal) (achievement-id uint))
+  (map-get? user-achievements { user: user, achievement-id: achievement-id })
+)
+
+(define-read-only (get-loyalty-stats)
+  {
+    total-achievements: (var-get total-achievements-minted),
+    bronze-threshold: loyalty-tier-bronze,
+    silver-threshold: loyalty-tier-silver,
+    gold-threshold: loyalty-tier-gold,
+    diamond-threshold: loyalty-tier-diamond
+  }
 )
