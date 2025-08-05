@@ -19,6 +19,11 @@
 (define-constant achievement-diamond-hands u3)
 (define-constant achievement-governance-champion u4)
 
+(define-constant err-goal-not-found (err u200))
+(define-constant err-goal-already-exists (err u201))
+(define-constant err-invalid-goal-params (err u202))
+
+(define-data-var goal-counter uint u0)
 
 (define-data-var total-locked-btc uint u0)
 (define-data-var current-interest-rate uint u500)
@@ -384,4 +389,145 @@
     gold-threshold: loyalty-tier-gold,
     diamond-threshold: loyalty-tier-diamond
   }
+)
+
+
+(define-map user-goals
+  { user: principal, goal-id: uint }
+  {
+    target-amount: uint,
+    current-progress: uint,
+    deadline-block: uint,
+    goal-name: (string-ascii 50),
+    completed: bool,
+    created-block: uint
+  }
+)
+
+(define-map goal-milestones
+  { user: principal, goal-id: uint, milestone: uint }
+  { achieved: bool }
+)
+
+(define-public (create-savings-goal (target-amount uint) (deadline-blocks uint) (goal-name (string-ascii 50)))
+  (let
+    (
+      (goal-id (+ (var-get goal-counter) u1))
+      (current-block stacks-block-height)
+      (deadline-block (+ current-block deadline-blocks))
+    )
+    (asserts! (> target-amount u0) err-invalid-goal-params)
+    (asserts! (> deadline-blocks u0) err-invalid-goal-params)
+    (asserts! (< deadline-blocks u52560) err-invalid-goal-params)
+    (map-set user-goals
+      { user: tx-sender, goal-id: goal-id }
+      {
+        target-amount: target-amount,
+        current-progress: u0,
+        deadline-block: deadline-block,
+        goal-name: goal-name,
+        completed: false,
+        created-block: current-block
+      }
+    )
+    (var-set goal-counter goal-id)
+    (unwrap-panic (update-goal-progress tx-sender goal-id))
+    (ok goal-id)
+  )
+)
+
+(define-public (update-goal-progress (user principal) (goal-id uint))
+  (let
+    (
+      (goal-data (unwrap! (map-get? user-goals { user: user, goal-id: goal-id }) err-goal-not-found))
+      (user-deposit (default-to { amount: u0, deposit-block: u0, last-claim-block: u0, lock-period: u0 }
+                                (map-get? user-deposits { user: user })))
+      (current-progress (get amount user-deposit))
+      (target-amount (get target-amount goal-data))
+      (progress-percentage (if (> target-amount u0) (/ (* current-progress u100) target-amount) u0))
+    )
+    (map-set user-goals
+      { user: user, goal-id: goal-id }
+      (merge goal-data { current-progress: current-progress })
+    )
+    (unwrap-panic (check-milestone-achievements user goal-id progress-percentage))
+    (if (>= current-progress target-amount)
+      (map-set user-goals
+        { user: user, goal-id: goal-id }
+        (merge goal-data { current-progress: current-progress, completed: true })
+      )
+      true
+    )
+    (ok current-progress)
+  )
+)
+
+(define-private (check-milestone-achievements (user principal) (goal-id uint) (progress-percentage uint))
+  (begin
+    (if (>= progress-percentage u25) (unwrap-panic (set-milestone user goal-id u25)) true)
+    (if (>= progress-percentage u50) (unwrap-panic (set-milestone user goal-id u50)) true)
+    (if (>= progress-percentage u75) (unwrap-panic (set-milestone user goal-id u75)) true)
+    (if (>= progress-percentage u100) (unwrap-panic (set-milestone user goal-id u100)) true)
+    (ok true)
+  )
+)
+
+(define-private (set-milestone (user principal) (goal-id uint) (milestone uint))
+  (if (is-none (map-get? goal-milestones { user: user, goal-id: goal-id, milestone: milestone }))
+    (begin
+      (map-set goal-milestones
+        { user: user, goal-id: goal-id, milestone: milestone }
+        { achieved: true }
+      )
+      (ok true)
+    )
+    (ok false)
+  )
+)
+
+(define-read-only (get-user-goal (user principal) (goal-id uint))
+  (map-get? user-goals { user: user, goal-id: goal-id })
+)
+
+(define-read-only (get-goal-milestone (user principal) (goal-id uint) (milestone uint))
+  (map-get? goal-milestones { user: user, goal-id: goal-id, milestone: milestone })
+)
+
+(define-read-only (calculate-goal-progress-percentage (user principal) (goal-id uint))
+  (match (map-get? user-goals { user: user, goal-id: goal-id })
+    goal-data
+    (let
+      (
+        (current-progress (get current-progress goal-data))
+        (target-amount (get target-amount goal-data))
+      )
+      (if (> target-amount u0)
+        (/ (* current-progress u100) target-amount)
+        u0
+      )
+    )
+    u0
+  )
+)
+
+(define-read-only (get-goal-stats (user principal) (goal-id uint))
+  (match (map-get? user-goals { user: user, goal-id: goal-id })
+    goal-data
+    {
+      progress-percentage: (calculate-goal-progress-percentage user goal-id),
+      days-remaining: (if (> (get deadline-block goal-data) stacks-block-height)
+                        (/ (- (get deadline-block goal-data) stacks-block-height) u144)
+                        u0),
+      is-on-track: (let
+        (
+          (progress-pct (calculate-goal-progress-percentage user goal-id))
+          (time-elapsed (- stacks-block-height (get created-block goal-data)))
+          (total-time (- (get deadline-block goal-data) (get created-block goal-data)))
+          (expected-progress (if (> total-time u0) (/ (* time-elapsed u100) total-time) u0))
+        )
+        (>= progress-pct expected-progress)
+      )
+    }
+    { progress-percentage: u0, days-remaining: u0, is-on-track: false }
+  )
 )
