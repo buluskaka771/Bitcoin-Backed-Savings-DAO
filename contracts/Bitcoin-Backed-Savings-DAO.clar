@@ -23,6 +23,12 @@
 (define-constant err-goal-already-exists (err u201))
 (define-constant err-invalid-goal-params (err u202))
 
+
+(define-constant err-referral-code-taken (err u300))
+(define-constant err-referral-code-invalid (err u301))
+(define-constant err-self-referral (err u302))
+(define-constant err-no-referral-rewards (err u303))
+
 (define-data-var goal-counter uint u0)
 
 (define-data-var total-locked-btc uint u0)
@@ -530,4 +536,98 @@
     }
     { progress-percentage: u0, days-remaining: u0, is-on-track: false }
   )
+)
+
+
+(define-map referral-codes
+  { code: (string-ascii 20) }
+  { owner: principal }
+)
+
+(define-map user-referral-data
+  { user: principal }
+  {
+    referral-code: (string-ascii 20),
+    referrals-made: uint,
+    total-referral-rewards: uint,
+    unclaimed-rewards: uint
+  }
+)
+
+(define-public (set-referral-code (code (string-ascii 20)))
+  (let
+    (
+      (existing-code (map-get? referral-codes { code: code }))
+      (user-data (default-to 
+        { referral-code: "", referrals-made: u0, total-referral-rewards: u0, unclaimed-rewards: u0 }
+        (map-get? user-referral-data { user: tx-sender })
+      ))
+    )
+    (asserts! (is-none existing-code) err-referral-code-taken)
+    (asserts! (> (len code) u2) err-referral-code-invalid)
+    (map-set referral-codes { code: code } { owner: tx-sender })
+    (map-set user-referral-data 
+      { user: tx-sender }
+      (merge user-data { referral-code: code })
+    )
+    (ok code)
+  )
+)
+
+(define-public (deposit-with-referral (amount uint) (lock-blocks uint) (referral-code (string-ascii 20)))
+  (let
+    (
+      (referrer-data (map-get? referral-codes { code: referral-code }))
+      (referrer (get owner (unwrap! referrer-data err-referral-code-invalid)))
+      (reward-amount (/ amount u20))
+      (referrer-stats (default-to
+        { referral-code: "", referrals-made: u0, total-referral-rewards: u0, unclaimed-rewards: u0 }
+        (map-get? user-referral-data { user: referrer })
+      ))
+    )
+    (asserts! (not (is-eq tx-sender referrer)) err-self-referral)
+    (try! (deposit-btc amount lock-blocks))
+    (map-set user-referral-data
+      { user: referrer }
+      (merge referrer-stats {
+        referrals-made: (+ (get referrals-made referrer-stats) u1),
+        total-referral-rewards: (+ (get total-referral-rewards referrer-stats) reward-amount),
+        unclaimed-rewards: (+ (get unclaimed-rewards referrer-stats) reward-amount)
+      })
+    )
+    (unwrap-panic (update-loyalty-points tx-sender "deposit"))
+    (unwrap-panic (update-loyalty-points referrer "deposit"))
+    (ok amount)
+  )
+)
+
+(define-public (claim-referral-rewards)
+  (let
+    (
+      (user-stats (unwrap! (map-get? user-referral-data { user: tx-sender }) err-not-found))
+      (unclaimed (get unclaimed-rewards user-stats))
+    )
+    (asserts! (> unclaimed u0) err-no-referral-rewards)
+    (try! (as-contract (stx-transfer? unclaimed tx-sender tx-sender)))
+    (map-set user-referral-data
+      { user: tx-sender }
+      (merge user-stats { unclaimed-rewards: u0 })
+    )
+    (ok unclaimed)
+  )
+)
+
+(define-read-only (get-referral-stats (user principal))
+  (map-get? user-referral-data { user: user })
+)
+
+(define-read-only (get-referral-code-owner (code (string-ascii 20)))
+  (map-get? referral-codes { code: code })
+)
+
+(define-read-only (calculate-referral-tier (referrals-made uint))
+  (if (>= referrals-made u50) "diamond-referrer"
+  (if (>= referrals-made u20) "gold-referrer"
+  (if (>= referrals-made u10) "silver-referrer"
+  (if (>= referrals-made u5) "bronze-referrer" "novice-referrer"))))
 )
