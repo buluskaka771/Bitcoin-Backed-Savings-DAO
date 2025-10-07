@@ -29,6 +29,10 @@
 (define-constant err-self-referral (err u302))
 (define-constant err-no-referral-rewards (err u303))
 
+(define-constant err-auto-compound-disabled (err u400))
+(define-constant err-too-soon-to-compound (err u401))
+(define-constant err-insufficient-interest (err u402))
+
 (define-data-var goal-counter uint u0)
 
 (define-data-var total-locked-btc uint u0)
@@ -630,4 +634,82 @@
   (if (>= referrals-made u20) "gold-referrer"
   (if (>= referrals-made u10) "silver-referrer"
   (if (>= referrals-made u5) "bronze-referrer" "novice-referrer"))))
+)
+
+(define-map auto-compound-config
+  { user: principal }
+  {
+    enabled: bool,
+    compound-interval-blocks: uint,
+    last-compound-block: uint,
+    total-compounds: uint,
+    bounty-percentage: uint
+  }
+)
+
+(define-map compound-history
+  { user: principal, compound-id: uint }
+  { amount-compounded: uint, block-height: uint, executor: principal }
+)
+
+(define-public (toggle-auto-compound (enabled bool) (interval-blocks uint) (bounty-pct uint))
+  (let
+    (
+      (current-config (default-to
+        { enabled: false, compound-interval-blocks: u1440, last-compound-block: u0, total-compounds: u0, bounty-percentage: u5 }
+        (map-get? auto-compound-config { user: tx-sender })
+      ))
+    )
+    (asserts! (<= bounty-pct u10) err-invalid-amount)
+    (asserts! (>= interval-blocks u144) err-invalid-amount)
+    (map-set auto-compound-config
+      { user: tx-sender }
+      {
+        enabled: enabled,
+        compound-interval-blocks: interval-blocks,
+        last-compound-block: (if (is-eq (get last-compound-block current-config) u0) stacks-block-height (get last-compound-block current-config)),
+        total-compounds: (get total-compounds current-config),
+        bounty-percentage: bounty-pct
+      }
+    )
+    (ok enabled)
+  )
+)
+
+(define-public (trigger-auto-compound (target-user principal))
+  (let
+    (
+      (config (unwrap! (map-get? auto-compound-config { user: target-user }) err-not-found))
+      (interest-amount (calculate-pending-interest target-user))
+      (blocks-since-last (- stacks-block-height (get last-compound-block config)))
+      (bounty-amount (/ (* interest-amount (get bounty-percentage config)) u100))
+      (compound-amount (- interest-amount bounty-amount))
+      (compound-id (+ (get total-compounds config) u1))
+    )
+    (asserts! (get enabled config) err-auto-compound-disabled)
+    (asserts! (>= blocks-since-last (get compound-interval-blocks config)) err-too-soon-to-compound)
+    (asserts! (> interest-amount u100) err-insufficient-interest)
+    (unwrap! (as-contract (stx-transfer? interest-amount (as-contract tx-sender) target-user)) err-insufficient-balance)
+    (map-set compound-history
+      { user: target-user, compound-id: compound-id }
+      { amount-compounded: compound-amount, block-height: stacks-block-height, executor: tx-sender }
+    )
+    (map-set auto-compound-config
+      { user: target-user }
+      (merge config { last-compound-block: stacks-block-height, total-compounds: compound-id })
+    )
+    (if (> bounty-amount u0)
+      (unwrap-panic (as-contract (stx-transfer? bounty-amount (as-contract tx-sender) tx-sender)))
+      true
+    )
+    (ok compound-amount)
+  )
+)
+
+(define-read-only (get-auto-compound-config (user principal))
+  (map-get? auto-compound-config { user: user })
+)
+
+(define-read-only (get-compound-history (user principal) (compound-id uint))
+  (map-get? compound-history { user: user, compound-id: compound-id })
 )
