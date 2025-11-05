@@ -713,3 +713,82 @@
 (define-read-only (get-compound-history (user principal) (compound-id uint))
   (map-get? compound-history { user: user, compound-id: compound-id })
 )
+
+
+(define-constant err-streak-expired (err u500))
+
+(define-map user-streaks
+  { user: principal }
+  {
+    current-streak: uint,
+    longest-streak: uint,
+    last-deposit-block: uint,
+    streak-start-block: uint,
+    streak-multiplier: uint
+  }
+)
+
+(define-public (update-deposit-streak (user principal))
+  (let
+    (
+      (current-streak-data (default-to
+        { current-streak: u0, longest-streak: u0, last-deposit-block: u0, streak-start-block: u0, streak-multiplier: u100 }
+        (map-get? user-streaks { user: user })
+      ))
+      (current-block stacks-block-height)
+      (blocks-since-last (- current-block (get last-deposit-block current-streak-data)))
+      (streak-window u720)
+      (is-streak-active (and (> (get last-deposit-block current-streak-data) u0) (<= blocks-since-last streak-window)))
+      (new-streak (if is-streak-active (+ (get current-streak current-streak-data) u1) u1))
+      (new-longest (if (> new-streak (get longest-streak current-streak-data)) new-streak (get longest-streak current-streak-data)))
+      (new-multiplier (calculate-streak-multiplier new-streak))
+      (new-start-block (if is-streak-active (get streak-start-block current-streak-data) current-block))
+    )
+    (map-set user-streaks
+      { user: user }
+      {
+        current-streak: new-streak,
+        longest-streak: new-longest,
+        last-deposit-block: current-block,
+        streak-start-block: new-start-block,
+        streak-multiplier: new-multiplier
+      }
+    )
+    (ok new-streak)
+  )
+)
+
+(define-private (calculate-streak-multiplier (streak uint))
+  (if (>= streak u50) u200
+  (if (>= streak u30) u175
+  (if (>= streak u20) u150
+  (if (>= streak u10) u125
+  (if (>= streak u5) u110 u100)))))
+)
+
+(define-read-only (get-user-streak (user principal))
+  (map-get? user-streaks { user: user })
+)
+
+(define-read-only (get-streak-multiplier (user principal))
+  (match (map-get? user-streaks { user: user })
+    streak-data (get streak-multiplier streak-data)
+    u100
+  )
+)
+
+(define-read-only (calculate-interest-with-streak (user principal))
+  (match (map-get? user-deposits { user: user })
+    user-deposit
+    (let
+      (
+        (current-block stacks-block-height)
+        (blocks-since-claim (- current-block (get last-claim-block user-deposit)))
+        (base-interest (/ (* (get amount user-deposit) (var-get current-interest-rate) blocks-since-claim) u1000000))
+        (streak-mult (get-streak-multiplier user))
+      )
+      (/ (* base-interest streak-mult) u100)
+    )
+    u0
+  )
+)
